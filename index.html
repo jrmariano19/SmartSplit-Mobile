@@ -63,7 +63,7 @@ input[type=file],input[type=number],select{width:100%;padding:12px;background:#0
 <div id="integratedOptions" hidden><p class="note">Conversão integrada usa FFmpeg e, para AV1, o decodificador do navegador quando compatível. As configurações são aplicadas ao iniciar nova análise.</p>
 <label for="splitStrategy">Modo de conversão</label><select id="splitStrategy"><option value="precise">Corte preciso — converter cada parte</option><option value="fast">Conversão rápida — converter uma vez e cortar</option></select><p class="note">O modo rápido usa mais memória e os cortes podem variar conforme os quadros-chave. Se falhar, selecione Corte preciso e analise novamente.</p>
 <label for="splitFormat">Formato</label><select id="splitFormat"><option value="vertical">Vertical 9:16</option><option value="landscape">Horizontal 16:9</option><option value="square">Quadrado 1:1</option><option value="portrait">Retrato 4:5</option></select>
-<label for="splitQuality">Resolução</label><select id="splitQuality"><option value="720">720p</option><option value="1080">1080p</option></select>
+<label for="splitQuality">Resolução</label><select id="splitQuality"><option value="480">480p — modo leve (24 fps)</option><option value="720" selected>720p</option><option value="1080">1080p</option></select>
 <label for="splitFraming">Enquadramento</label><select id="splitFraming"><option value="fit">Imagem inteira com bordas</option><option value="fill">Preencher (corte central)</option></select>
 </div></div>
 <button class="main-btn" id="analyzeBtn" style="margin-top:15px">Analisar e Dividir</button>
@@ -230,7 +230,7 @@ function socialFilter(settings) {
   return normalize + (framing === "fill"
     ? `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop=${width}:${height}`
     : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`)
-    + ",setsar=1,fps=30,format=yuv420p";
+    + ",setsar=1,fps=" + (settings.frameRate || 30) + ",format=yuv420p";
 }
 function extractionArgs(start, duration, outputName, settings) {
   const args = ["-ss", String(start), "-i", sourceInputName, "-t", String(duration)];
@@ -639,7 +639,7 @@ function getSplitSettings() {
   const format = $("splitFormat").value, base = Number($("splitQuality").value);
   const sizes = {vertical:[base,base*16/9],landscape:[base*16/9,base],square:[base,base],portrait:[base,base*5/4]};
   const [width,height] = sizes[format].map(v=>Math.round(v/2)*2);
-  return {format,width,height,framing:$("splitFraming").value};
+  return {format,width,height,framing:$("splitFraming").value,frameRate:base===480?24:30};
 }
 async function runSplitBatch() {
   if (analysisBusy || extractionBusy || splitBatchRunning || !splitPlan) return;
@@ -751,7 +751,7 @@ async function convertAv1InBrowser(file, settings, trim = null) {
       input, output, tracks: "primary", showWarnings: false,
       ...(trim ? {trim} : {}),
       video: { codec: "avc", width: settings.width, height: settings.height,
-        fit: settings.framing === "fill" ? "cover" : "contain", frameRate: 30,
+        fit: settings.framing === "fill" ? "cover" : "contain", frameRate: settings.frameRate || 30,
         quality: media.QUALITY_MEDIUM, forceTranscode: true },
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000, forceTranscode: true }
     });
