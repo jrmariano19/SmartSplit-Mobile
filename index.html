@@ -60,7 +60,7 @@ input[type=file],input[type=number],select{width:100%;padding:12px;background:#0
 <div class="form-group">
 <label><input type="checkbox" id="integratedConvert"> Converter as partes antes de baixar (MP4)</label>
 <label><input type="checkbox" id="integratedBatch"> Extrair todas automaticamente</label>
-<div id="integratedOptions" hidden><p class="note">Conversão integrada usa FFmpeg; vídeos AV1 podem exigir a aba Converter vídeo. As configurações são aplicadas ao iniciar nova análise.</p>
+<div id="integratedOptions" hidden><p class="note">Conversão integrada usa FFmpeg e, para AV1, o decodificador do navegador quando compatível. As configurações são aplicadas ao iniciar nova análise.</p>
 <label for="splitFormat">Formato</label><select id="splitFormat"><option value="vertical">Vertical 9:16</option><option value="landscape">Horizontal 16:9</option><option value="square">Quadrado 1:1</option><option value="portrait">Retrato 4:5</option></select>
 <label for="splitQuality">Resolução</label><select id="splitQuality"><option value="720">720p</option><option value="1080">1080p</option></select>
 <label for="splitFraming">Enquadramento</label><select id="splitFraming"><option value="fit">Imagem inteira com bordas</option><option value="fill">Preencher (corte central)</option></select>
@@ -68,7 +68,8 @@ input[type=file],input[type=number],select{width:100%;padding:12px;background:#0
 <button class="main-btn" id="analyzeBtn" style="margin-top:15px">Analisar e Dividir</button>
 <button type="button" class="main-btn" id="splitBatchBtn" style="margin-top:12px" hidden>Processar partes restantes</button>
 <button type="button" class="main-btn" id="splitCancel" style="margin-top:12px" hidden>Parar após a parte atual</button>
-<button type="button" class="main-btn" id="splitZipBtn" style="margin-top:12px" hidden>Baixar partes prontas em ZIP</button>
+<button type="button" class="main-btn" id="splitZipBtn" style="margin-top:12px" disabled>Baixar todas as partes em ZIP</button>
+<button type="button" class="main-btn" id="splitPartialZip" style="margin-top:12px" hidden>Baixar somente partes prontas em ZIP</button>
 <div id="splitZipResult"></div>
 </section>
 <section id="convertPanel" aria-label="Converter vídeo" hidden>
@@ -150,7 +151,11 @@ function updateControls() {
   $("zipBtn").disabled = busy || convertedFiles.length === 0;
   ["integratedConvert","integratedBatch","splitFormat","splitQuality","splitFraming","splitBatchBtn","splitZipBtn"].forEach(id => $(id).disabled = busy);
   $("splitBatchBtn").hidden = !splitPlan || splitArtifacts.size >= splitPlan.points.length - 1;
-  $("splitZipBtn").hidden = splitArtifacts.size === 0;
+  $("splitPartialZip").hidden = !splitPlan || !splitArtifacts.size || splitArtifacts.size === splitPlan.points.length-1;
+  $("splitPartialZip").disabled = busy;
+  $("splitZipBtn").hidden = false;
+  $("splitZipBtn").disabled = busy || !splitPlan;
+  $("splitZipBtn").textContent = splitPlan && splitArtifacts.size === splitPlan.points.length-1 ? "Baixar todas as partes em ZIP" : "Processar e baixar todas em ZIP";
   document.querySelectorAll("button.queue-move").forEach(el => { el.disabled = busy; });
   document.querySelectorAll("button.btn-download").forEach(el => { el.disabled = busy; });
   document.querySelectorAll("button.btn-preview").forEach(el => { el.disabled = busy || !previewAvailable; });
@@ -176,7 +181,8 @@ function clearDownloads() {
   splitZipUrl = null;
   $("splitZipResult").replaceChildren();
   $("splitBatchBtn").hidden = true;
-  $("splitZipBtn").hidden = true;
+  $("splitZipBtn").disabled = true;
+  $("splitPartialZip").hidden = true;
   zipDownloadUrl = null;
   $("batchDownload").hidden = true;
   $("zipResult").replaceChildren();
@@ -530,8 +536,12 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
   btn.disabled = true;
   btn.textContent = "Preparando...";
   try {
-    const engine = await prepareSource();
+    let engine = null;
+    const nativeBlob = settings && splitPlan ? await convertAv1InBrowser(sourceFile, settings, {start,end}) : null;
+    if (!nativeBlob) {
+    engine = await prepareSource();
     try { await engine.deleteFile(outputName); } catch (_) {}
+    }
     const duration = Math.max(.1, end - start);
     const message = settings
       ? "Convertendo vídeo para MP4 " + settings.width + " × " + settings.height + ". Mantenha a tela ligada; isso pode levar vários minutos."
@@ -548,6 +558,8 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
       if (/error|invalid|failed|not found|memory|unsupported/i.test(message || "")) errorLogs.push(message);
       if (errorLogs.length > 3) errorLogs.shift();
     };
+    let blob = nativeBlob;
+    if (!blob) {
     engine.on("log", onLog);
     engine.on("progress", onProgress);
     let result;
@@ -556,7 +568,8 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
     if (result !== 0) throw new Error((settings ? "Não foi possível converter o vídeo." : "Não foi possível extrair o trecho no formato original.") + (errorLogs.length ? " Detalhes: " + errorLogs.join(" | ") : " Pode haver incompatibilidade de formato ou falta de memória."));
     const data = await engine.readFile(outputName);
     if (!data || !data.length) throw new Error("O arquivo extraído ficou vazio.");
-    const blob = new Blob([data], { type: settings ? "video/mp4" : outputMime });
+    blob = new Blob([data], { type: settings ? "video/mp4" : outputMime });
+    }
     const url = URL.createObjectURL(blob);
     downloadUrls.push(url);
     const link = document.createElement("a");
@@ -579,11 +592,12 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
       btn.replaceWith(link);
     } else if (settings) $("conversionResult").replaceChildren(link);
     else btn.replaceWith(link);
-    try { await engine.deleteFile(outputName); } catch (_) {}
+    if (engine) { try { await engine.deleteFile(outputName); } catch (_) {} }
     setStatus(settings && !splitPlan ? "Conversão concluída. Toque em Baixar vídeo MP4 para salvar no aparelho." : "Parte " + partNum + " pronta. Toque no botão verde 'Baixar parte " + partNum + "' para salvar no aparelho.");
   } catch (error) {
     try { if (ffmpeg && ffmpeg.loaded) await ffmpeg.deleteFile(outputName); } catch (_) {}
     setStatus((settings ? "Falha na conversão: " : "Falha na extração: ") + (error.message || error) + "\nMantenha esta página aberta e tente novamente.");
+    btn.dataset.splitError = error.message || String(error);
     btn.textContent = "Tentar novamente";
   } finally {
     extractionBusy = false;
@@ -616,7 +630,7 @@ async function runSplitBatch() {
       await gravarParte(plan.points[i-1],plan.points[i],i,btn,plan.settings);
       if (!splitArtifacts.has(i)) {
         queueStatusPrefix = "";
-        setStatus("Processamento pausado na parte "+i+". As partes prontas continuam disponíveis. Tente novamente ou use a divisão original se o codec não for compatível.");
+        setStatus("Processamento pausado na parte "+i+". "+(btn.dataset.splitError || "Falha desconhecida.")+" As partes prontas continuam disponíveis.");
         return;
       }
     }
@@ -629,8 +643,13 @@ async function runSplitBatch() {
     updateControls();
   }
 }
-async function downloadSplitZip() {
-  if (analysisBusy || extractionBusy || splitBatchRunning || !splitArtifacts.size) return;
+async function downloadSplitZip(partial = false) {
+  if (analysisBusy || extractionBusy || splitBatchRunning || !splitPlan) return;
+  if (!partial && splitArtifacts.size < splitPlan.points.length-1) {
+    await runSplitBatch();
+    if (!splitPlan || splitArtifacts.size < splitPlan.points.length-1) return;
+  }
+  if (!splitArtifacts.size) return;
   if (splitZipUrl) { $("splitZipResult").querySelector("a")?.click(); return; }
   analysisBusy=true; updateControls();
   let writer;
@@ -658,10 +677,11 @@ async function downloadSplitZip() {
 $("integratedConvert").addEventListener("change",()=>{$("integratedOptions").hidden=!$("integratedConvert").checked;});
 $("splitBatchBtn").addEventListener("click",runSplitBatch);
 $("splitCancel").addEventListener("click",()=>{splitStop=true;$("splitCancel").disabled=true;});
-$("splitZipBtn").addEventListener("click",downloadSplitZip);
+$("splitZipBtn").addEventListener("click",()=>downloadSplitZip(false));
+$("splitPartialZip").addEventListener("click",()=>downloadSplitZip(true));
 // AV1 is demuxable but not software-decodable in the bundled FFmpeg core.
 // Route only AV1 through WebCodecs; keep the existing split path untouched.
-async function convertAv1InBrowser(file, settings) {
+async function convertAv1InBrowser(file, settings, trim = null) {
   const media = await import("mediabunny");
   const input = new media.Input({ source: new media.BlobSource(file), formats: media.ALL_FORMATS });
   let conversion = null;
@@ -696,6 +716,7 @@ async function convertAv1InBrowser(file, settings) {
     output = new media.Output({ format: new media.Mp4OutputFormat({ fastStart: "in-memory" }), target: new media.BufferTarget() });
     conversion = await media.Conversion.init({
       input, output, tracks: "primary", showWarnings: false,
+      ...(trim ? {trim} : {}),
       video: { codec: "avc", width: settings.width, height: settings.height,
         fit: settings.framing === "fill" ? "cover" : "contain", frameRate: 30,
         quality: media.QUALITY_MEDIUM, forceTranscode: true },
