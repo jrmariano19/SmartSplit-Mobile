@@ -722,7 +722,6 @@ async function convertAv1InBrowser(file, settings, trim = null) {
       input, output, tracks: "primary", showWarnings: false,
       ...(trim ? {trim} : {}),
       video: { codec: "avc", width: settings.width, height: settings.height,
-        ...(trim ? {hardwareAcceleration:"prefer-hardware"} : {}),
         fit: settings.framing === "fill" ? "cover" : "contain", frameRate: 30,
         quality: media.QUALITY_MEDIUM, forceTranscode: true },
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000, forceTranscode: true }
