@@ -622,11 +622,15 @@ async function runSplitBatch() {
   const plan = splitPlan;
   try {
     const total = plan.points.length-1;
+    const batchStarted = performance.now();
+    const initialDone = splitArtifacts.size;
     for (let i=1;i<=total && !splitStop;i++) {
       if (splitArtifacts.has(i)) continue;
       const btn = $("resultsContainer").querySelector('button[data-part="'+i+'"]');
       if (!btn) continue;
-      queueStatusPrefix = "Parte "+i+" de "+total+"\n";
+      const done = splitArtifacts.size-initialDone;
+      const eta = done > 0 ? Math.ceil((performance.now()-batchStarted)/1000/done*(total-splitArtifacts.size)) : null;
+      queueStatusPrefix = "Parte "+i+" de "+total+" — "+Math.floor(splitArtifacts.size/total*100)+"% concluído no total"+(eta===null?"":" — restante estimado: "+Math.ceil(eta/60)+" min")+"\n";
       await gravarParte(plan.points[i-1],plan.points[i],i,btn,plan.settings);
       if (!splitArtifacts.has(i)) {
         queueStatusPrefix = "";
@@ -718,6 +722,7 @@ async function convertAv1InBrowser(file, settings, trim = null) {
       input, output, tracks: "primary", showWarnings: false,
       ...(trim ? {trim} : {}),
       video: { codec: "avc", width: settings.width, height: settings.height,
+        ...(trim ? {hardwareAcceleration:"prefer-hardware"} : {}),
         fit: settings.framing === "fill" ? "cover" : "contain", frameRate: 30,
         quality: media.QUALITY_MEDIUM, forceTranscode: true },
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000, forceTranscode: true }
