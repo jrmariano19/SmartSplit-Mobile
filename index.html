@@ -57,7 +57,21 @@ input[type=file],input[type=number],select{width:100%;padding:12px;background:#0
 <option value="equal">Duração igual</option>
 </select>
 </div>
+<div class="form-group">
+<label><input type="checkbox" id="integratedConvert"> Converter as partes antes de baixar (MP4)</label>
+<label><input type="checkbox" id="integratedBatch"> Extrair todas automaticamente</label>
+<div id="integratedOptions" hidden><p class="note">Conversão integrada usa FFmpeg e, para AV1, o decodificador do navegador quando compatível. As configurações são aplicadas ao iniciar nova análise.</p>
+<label for="splitStrategy">Modo de conversão</label><select id="splitStrategy"><option value="precise">Corte preciso — converter cada parte</option><option value="fast">Conversão rápida — converter uma vez e cortar</option></select><p class="note">O modo rápido usa mais memória e os cortes podem variar conforme os quadros-chave. Se falhar, selecione Corte preciso e analise novamente.</p>
+<label for="splitFormat">Formato</label><select id="splitFormat"><option value="vertical">Vertical 9:16</option><option value="landscape">Horizontal 16:9</option><option value="square">Quadrado 1:1</option><option value="portrait">Retrato 4:5</option></select>
+<label for="splitQuality">Resolução</label><select id="splitQuality"><option value="480">480p — modo leve (24 fps)</option><option value="720" selected>720p</option><option value="1080">1080p</option></select>
+<label for="splitFraming">Enquadramento</label><select id="splitFraming"><option value="fit">Imagem inteira com bordas</option><option value="fill">Preencher (corte central)</option></select>
+</div></div>
 <button class="main-btn" id="analyzeBtn" style="margin-top:15px">Analisar e Dividir</button>
+<button type="button" class="main-btn" id="splitBatchBtn" style="margin-top:12px" hidden>Processar partes restantes</button>
+<button type="button" class="main-btn" id="splitCancel" style="margin-top:12px" hidden>Parar após a parte atual</button>
+<button type="button" class="main-btn" id="splitZipBtn" style="margin-top:12px" disabled>Baixar todas as partes em ZIP</button>
+<button type="button" class="main-btn" id="splitPartialZip" style="margin-top:12px" hidden>Baixar somente partes prontas em ZIP</button>
+<div id="splitZipResult"></div>
 </section>
 <section id="convertPanel" aria-label="Converter vídeo" hidden>
 <p class="note" style="margin-bottom:15px">Selecione todos os vídeos que deseja converter. Confira a ordem na fila: eles serão convertidos um após o outro, com nomes numerados. Ao terminar, baixe os MP4 juntos em um ZIP ou separadamente. Para converter uma parte, primeiro baixe essa parte na aba Dividir vídeo e selecione o arquivo acima.</p>
@@ -126,15 +140,23 @@ let convertedFiles = [];
 let zipDownloadUrl = null;
 let conversionFiles = [];
 let queueStatusPrefix = "";
+let splitPlan = null, splitArtifacts = new Map(), splitStop = false, splitZipUrl = null, splitBatchRunning = false;
 
 const $ = (id) => document.getElementById(id);
 const progressBox = $("progressBox");
 const analyzeBtn = $("analyzeBtn");
 
 function updateControls() {
-  const busy = analysisBusy || extractionBusy;
+  const busy = analysisBusy || extractionBusy || splitBatchRunning;
   [analyzeBtn, $("videoFile"), $("partsCount"), $("mode"), $("socialFormat"), $("framing"), $("quality"), $("convertBtn"), $("splitTab"), $("convertTab")].forEach(el => { el.disabled = busy; });
   $("zipBtn").disabled = busy || convertedFiles.length === 0;
+  ["integratedConvert","integratedBatch","splitStrategy","splitFormat","splitQuality","splitFraming","splitBatchBtn","splitZipBtn"].forEach(id => $(id).disabled = busy);
+  $("splitBatchBtn").hidden = !splitPlan || splitArtifacts.size >= splitPlan.points.length - 1;
+  $("splitPartialZip").hidden = !splitPlan || !splitArtifacts.size || splitArtifacts.size === splitPlan.points.length-1;
+  $("splitPartialZip").disabled = busy;
+  $("splitZipBtn").hidden = false;
+  $("splitZipBtn").disabled = busy || !splitPlan;
+  $("splitZipBtn").textContent = splitPlan && splitArtifacts.size === splitPlan.points.length-1 ? "Baixar todas as partes em ZIP" : "Processar e baixar todas em ZIP";
   document.querySelectorAll("button.queue-move").forEach(el => { el.disabled = busy; });
   document.querySelectorAll("button.btn-download").forEach(el => { el.disabled = busy; });
   document.querySelectorAll("button.btn-preview").forEach(el => { el.disabled = busy || !previewAvailable; });
@@ -155,6 +177,13 @@ function clearDownloads() {
   downloadUrls.forEach(url => URL.revokeObjectURL(url));
   downloadUrls = [];
   convertedFiles = [];
+  splitPlan = null;
+  splitArtifacts.clear();
+  splitZipUrl = null;
+  $("splitZipResult").replaceChildren();
+  $("splitBatchBtn").hidden = true;
+  $("splitZipBtn").disabled = true;
+  $("splitPartialZip").hidden = true;
   zipDownloadUrl = null;
   $("batchDownload").hidden = true;
   $("zipResult").replaceChildren();
@@ -201,7 +230,7 @@ function socialFilter(settings) {
   return normalize + (framing === "fill"
     ? `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop=${width}:${height}`
     : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`)
-    + ",setsar=1,fps=30,format=yuv420p";
+    + ",setsar=1,fps=" + (settings.frameRate || 30) + ",format=yuv420p";
 }
 function extractionArgs(start, duration, outputName, settings) {
   const args = ["-ss", String(start), "-i", sourceInputName, "-t", String(duration)];
@@ -426,6 +455,7 @@ async function iniciarAnalise() {
       cutPoints.push(target);
     }
     cutPoints.push(duration);
+    splitPlan = { points: cutPoints, settings: getSplitSettings(), strategy: $("splitStrategy").value, original: sourceFile, fastFile: null };
     renderizarResultados(cutPoints);
     setStatus("Análise concluída" + (useFFmpeg ? " pelo FFmpeg" : "") + ". " + partsCount + " partes prontas para extração.");
   } catch (error) {
@@ -434,6 +464,7 @@ async function iniciarAnalise() {
     analysisBusy = false;
     updateControls();
   }
+  if (splitPlan && $("integratedBatch").checked) await runSplitBatch();
 }
 async function findBestSceneCut(video, targetSec, totalDuration, interval) {
   const canvas = $("procCanvas");
@@ -479,7 +510,7 @@ function renderizarResultados(points) {
   }
   $("resultsContainer").innerHTML = html;
   $("resultsContainer").querySelectorAll(".btn-preview").forEach(btn => btn.addEventListener("click", () => previsualizarParte(Number(btn.dataset.start), Number(btn.dataset.end))));
-  $("resultsContainer").querySelectorAll(".btn-download").forEach(btn => btn.addEventListener("click", () => gravarParte(Number(btn.dataset.start), Number(btn.dataset.end), Number(btn.dataset.part), btn)));
+  $("resultsContainer").querySelectorAll(".btn-download").forEach(btn => btn.addEventListener("click", () => gravarParte(Number(btn.dataset.start), Number(btn.dataset.end), Number(btn.dataset.part), btn, splitPlan?.settings || null)));
 }
 function previsualizarParte(start, end) {
   if (analysisBusy || extractionBusy || !previewAvailable) return;
@@ -506,15 +537,21 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
   btn.disabled = true;
   btn.textContent = "Preparando...";
   try {
-    const engine = await prepareSource();
+    let engine = null;
+    const fast = !!(settings && splitPlan?.strategy === "fast");
+    if (fast) await prepareFastSplit(splitPlan);
+    const nativeBlob = settings && splitPlan && !fast ? await convertAv1InBrowser(sourceFile, settings, {start,end}) : null;
+    if (!nativeBlob) {
+    engine = await prepareSource();
     try { await engine.deleteFile(outputName); } catch (_) {}
+    }
     const duration = Math.max(.1, end - start);
-    const message = settings
+    const message = settings && !fast
       ? "Convertendo vídeo para MP4 " + settings.width + " × " + settings.height + ". Mantenha a tela ligada; isso pode levar vários minutos."
       : "Cortando parte " + partNum + " de forma direta, preservando áudio e vídeo. Aguarde...";
     setStatus(message);
     const onProgress = ({ time }) => {
-      if (settings && Number.isFinite(time)) {
+      if (settings && !fast && Number.isFinite(time)) {
         const percent = Math.max(0, Math.min(99, Math.floor(time / 1000000 / duration * 100)));
         setStatus(message + "\nProgresso aproximado: " + percent + "%");
       }
@@ -524,15 +561,18 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
       if (/error|invalid|failed|not found|memory|unsupported/i.test(message || "")) errorLogs.push(message);
       if (errorLogs.length > 3) errorLogs.shift();
     };
+    let blob = nativeBlob;
+    if (!blob) {
     engine.on("log", onLog);
     engine.on("progress", onProgress);
     let result;
-    try { result = await engine.exec(extractionArgs(start, duration, outputName, settings)); }
+    try { result = await engine.exec(extractionArgs(start, duration, outputName, fast ? null : settings)); }
     finally { engine.off("progress", onProgress); engine.off("log", onLog); }
     if (result !== 0) throw new Error((settings ? "Não foi possível converter o vídeo." : "Não foi possível extrair o trecho no formato original.") + (errorLogs.length ? " Detalhes: " + errorLogs.join(" | ") : " Pode haver incompatibilidade de formato ou falta de memória."));
     const data = await engine.readFile(outputName);
     if (!data || !data.length) throw new Error("O arquivo extraído ficou vazio.");
-    const blob = new Blob([data], { type: settings ? "video/mp4" : outputMime });
+    blob = new Blob([data], { type: settings ? "video/mp4" : outputMime });
+    }
     const url = URL.createObjectURL(blob);
     downloadUrls.push(url);
     const link = document.createElement("a");
@@ -543,13 +583,24 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
     if (settings) link.download = "SmartSplit_convertido_" + settings.format + ".mp4";
     link.style.textAlign = "center";
     link.style.textDecoration = "none";
-    if (settings) $("conversionResult").replaceChildren(link);
+    if (splitPlan) {
+      link.download = "SmartSplit_parte_" + String(partNum).padStart(2,"0") + "." + extension;
+      link.textContent = "⬇ Baixar parte " + partNum;
+      splitArtifacts.set(partNum, {name: link.download, blob});
+      if (splitZipUrl) {
+        URL.revokeObjectURL(splitZipUrl);
+        splitZipUrl = null;
+        $("splitZipResult").replaceChildren();
+      }
+      btn.replaceWith(link);
+    } else if (settings) $("conversionResult").replaceChildren(link);
     else btn.replaceWith(link);
-    try { await engine.deleteFile(outputName); } catch (_) {}
-    setStatus(settings ? "Conversão concluída. Toque em Baixar vídeo MP4 para salvar no aparelho." : "Parte " + partNum + " pronta. Toque no botão verde 'Baixar parte " + partNum + "' para salvar no aparelho.");
+    if (engine) { try { await engine.deleteFile(outputName); } catch (_) {} }
+    setStatus(settings && !splitPlan ? "Conversão concluída. Toque em Baixar vídeo MP4 para salvar no aparelho." : "Parte " + partNum + " pronta. Toque no botão verde 'Baixar parte " + partNum + "' para salvar no aparelho.");
   } catch (error) {
     try { if (ffmpeg && ffmpeg.loaded) await ffmpeg.deleteFile(outputName); } catch (_) {}
     setStatus((settings ? "Falha na conversão: " : "Falha na extração: ") + (error.message || error) + "\nMantenha esta página aberta e tente novamente.");
+    btn.dataset.splitError = error.message || String(error);
     btn.textContent = "Tentar novamente";
   } finally {
     extractionBusy = false;
@@ -557,9 +608,113 @@ async function gravarParte(start, end, partNum, btn, settings = null) {
     if (btn.isConnected && btn.textContent !== "Tentar novamente") btn.textContent = originalText;
   }
 }
+async function prepareFastSplit(plan) {
+  if (plan.fastFile) {
+    sourceFile = plan.fastFile;
+    getOutputFormat(sourceFile);
+    return;
+  }
+  const original = plan.original;
+  setStatus("Modo rápido: convertendo o vídeo completo uma única vez. Os cortes serão extraídos depois.");
+  try {
+    const blob = await convertFileToMp4(original, plan.settings);
+    if (!blob?.size) throw new Error("Conversão completa vazia.");
+    plan.fastFile = new File([blob], "smartsplit_fast.mp4", {type:"video/mp4"});
+    sourceFile = plan.fastFile;
+    getOutputFormat(sourceFile);
+    selectedRead = null;
+  } catch(error) {
+    sourceFile = original;
+    getOutputFormat(original);
+    selectedRead = null;
+    if (ffmpeg) ffmpeg.terminate();
+    ffmpeg = null;
+    loadedSourceFile = null;
+    loadedSourcePath = null;
+    throw new Error("Modo rápido: "+(error.message||error)+". Se necessário, use Corte preciso.");
+  }
+}
+function getSplitSettings() {
+  if (!$("integratedConvert").checked) return null;
+  const format = $("splitFormat").value, base = Number($("splitQuality").value);
+  const sizes = {vertical:[base,base*16/9],landscape:[base*16/9,base],square:[base,base],portrait:[base,base*5/4]};
+  const [width,height] = sizes[format].map(v=>Math.round(v/2)*2);
+  return {format,width,height,framing:$("splitFraming").value,frameRate:base===480?24:30};
+}
+async function runSplitBatch() {
+  if (analysisBusy || extractionBusy || splitBatchRunning || !splitPlan) return;
+  splitBatchRunning = true;
+  updateControls();
+  splitStop = false;
+  $("splitCancel").hidden = false;
+  $("splitCancel").disabled = false;
+  const plan = splitPlan;
+  try {
+    const total = plan.points.length-1;
+    const batchStarted = performance.now();
+    const initialDone = splitArtifacts.size;
+    for (let i=1;i<=total && !splitStop;i++) {
+      if (splitArtifacts.has(i)) continue;
+      const btn = $("resultsContainer").querySelector('button[data-part="'+i+'"]');
+      if (!btn) continue;
+      const done = splitArtifacts.size-initialDone;
+      const eta = done > 0 && plan.strategy !== "fast" ? Math.ceil((performance.now()-batchStarted)/1000/done*(total-splitArtifacts.size)) : null;
+      queueStatusPrefix = "Parte "+i+" de "+total+" — "+Math.floor(splitArtifacts.size/total*100)+"% concluído no total"+(eta===null?"":" — restante estimado: "+Math.ceil(eta/60)+" min")+"\n";
+      await gravarParte(plan.points[i-1],plan.points[i],i,btn,plan.settings);
+      if (!splitArtifacts.has(i)) {
+        queueStatusPrefix = "";
+        setStatus("Processamento pausado na parte "+i+". "+(btn.dataset.splitError || "Falha desconhecida.")+" As partes prontas continuam disponíveis.");
+        return;
+      }
+    }
+    queueStatusPrefix = "";
+    setStatus((splitStop?"Processamento interrompido. ":"Processamento concluído. ")+splitArtifacts.size+" de "+total+" partes prontas.");
+  } finally {
+    queueStatusPrefix="";
+    splitBatchRunning=false;
+    $("splitCancel").hidden=true;
+    updateControls();
+  }
+}
+async function downloadSplitZip(partial = false) {
+  if (analysisBusy || extractionBusy || splitBatchRunning || !splitPlan) return;
+  if (!partial && splitArtifacts.size < splitPlan.points.length-1) {
+    await runSplitBatch();
+    if (!splitPlan || splitArtifacts.size < splitPlan.points.length-1) return;
+  }
+  if (!splitArtifacts.size) return;
+  if (splitZipUrl) { $("splitZipResult").querySelector("a")?.click(); return; }
+  analysisBusy=true; updateControls();
+  let writer;
+  try {
+    const {ZipWriter,BlobWriter,BlobReader}=await import("@zip.js/zip.js");
+    writer=new ZipWriter(new BlobWriter("application/zip"),{level:0,useWebWorkers:false});
+    const files=[...splitArtifacts.entries()].sort((a,b)=>a[0]-b[0]);
+    for(let i=0;i<files.length;i++){
+      setStatus("Preparando ZIP das partes: "+(i+1)+" de "+files.length);
+      await writer.add(files[i][1].name,new BlobReader(files[i][1].blob),{level:0});
+    }
+    const archive=await writer.close(); writer=null;
+    splitZipUrl=URL.createObjectURL(archive); downloadUrls.push(splitZipUrl);
+    const link=document.createElement("a");
+    link.href=splitZipUrl; link.download="SmartSplit_partes.zip"; link.className="btn-small btn-download";
+    link.textContent="⬇ Salvar ZIP ("+files.length+" partes)";
+    $("splitZipResult").replaceChildren(link);
+    setStatus("ZIP pronto. Inclui "+files.length+" partes concluídas.");
+    link.click();
+  } catch(error) {
+    if(writer) {try{await writer.close();}catch(_){}}
+    setStatus("Falha ao gerar ZIP: "+(error.message||error)+". Baixe individualmente.");
+  } finally {analysisBusy=false;updateControls();}
+}
+$("integratedConvert").addEventListener("change",()=>{$("integratedOptions").hidden=!$("integratedConvert").checked;});
+$("splitBatchBtn").addEventListener("click",runSplitBatch);
+$("splitCancel").addEventListener("click",()=>{splitStop=true;$("splitCancel").disabled=true;});
+$("splitZipBtn").addEventListener("click",()=>downloadSplitZip(false));
+$("splitPartialZip").addEventListener("click",()=>downloadSplitZip(true));
 // AV1 is demuxable but not software-decodable in the bundled FFmpeg core.
 // Route only AV1 through WebCodecs; keep the existing split path untouched.
-async function convertAv1InBrowser(file, settings) {
+async function convertAv1InBrowser(file, settings, trim = null) {
   const media = await import("mediabunny");
   const input = new media.Input({ source: new media.BlobSource(file), formats: media.ALL_FORMATS });
   let conversion = null;
@@ -594,8 +749,9 @@ async function convertAv1InBrowser(file, settings) {
     output = new media.Output({ format: new media.Mp4OutputFormat({ fastStart: "in-memory" }), target: new media.BufferTarget() });
     conversion = await media.Conversion.init({
       input, output, tracks: "primary", showWarnings: false,
+      ...(trim ? {trim} : {}),
       video: { codec: "avc", width: settings.width, height: settings.height,
-        fit: settings.framing === "fill" ? "cover" : "contain", frameRate: 30,
+        fit: settings.framing === "fill" ? "cover" : "contain", frameRate: settings.frameRate || 30,
         quality: media.QUALITY_MEDIUM, forceTranscode: true },
       audio: { codec: "aac", numberOfChannels: 2, sampleRate: 48000, forceTranscode: true }
     });
@@ -604,7 +760,7 @@ async function convertAv1InBrowser(file, settings) {
     if (!conversion.isValid || lostTrack) {
       throw new Error("O navegador não conseguiu preparar vídeo e áudio compatíveis. Nenhum arquivo incompleto foi liberado." + (lostTrack ? " Detalhe: " + lostTrack.reason : ""));
     }
-    conversion.onProgress = progress => setStatus("Convertendo AV1 para MP4 H.264 com áudio, se houver. Mantenha esta página aberta.\nProgresso: " + Math.min(99, Math.max(0, Math.floor(progress * 100))) + "%");
+    conversion.onProgress = progress => setStatus((splitPlan?.strategy === "fast" && !trim ? "Modo rápido: conversão única do vídeo completo. " : "")+"Convertendo AV1 para MP4 H.264 com áudio, se houver. Mantenha esta página aberta.\nProgresso: " + Math.min(99, Math.max(0, Math.floor(progress * 100))) + "%");
     await conversion.execute();
     if (!output.target.buffer?.byteLength) throw new Error("O conversor não gerou um arquivo válido.");
     completed = true;
